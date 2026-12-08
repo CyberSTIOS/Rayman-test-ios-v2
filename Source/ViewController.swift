@@ -1,466 +1,970 @@
 import UIKit
-import SpriteKit
-import CoreGraphics
 
-// MARK: - Game states
+private enum SpriteSheetCropper {
+    /// Crops a normalized (0.0...1.0) rectangle so it adapts to any PNG resolution.
+    static func cropNormalized(image: UIImage, normRect: CGRect) -> UIImage? {
+        guard let cgImage = image.cgImage else { return nil }
+        let width = CGFloat(cgImage.width)
+        let height = CGFloat(cgImage.height)
 
-private enum PlayerAction {
-    case idle, walk, run, jump, fall, fly, punch, crouch, prone, landing
-}
-
-private struct Controls {
-    var left = false
-    var right = false
-    var jump = false
-    var fly = false
-    var punch = false
-    var crouch = false
-    var prone = false
-}
-
-// MARK: - Atlas support
-
-/// A normalized crop: x/y/width/height are in the 0...1 range.
-/// The rectangles are deliberately kept in one place so the exact crops
-/// can be calibrated against the original PNG atlases without changing gameplay.
-private struct AtlasRegion {
-    let image: String
-    let rect: CGRect
-}
-
-private final class RaymanAtlas {
-    private var images: [String: CGImage] = [:]
-
-    init() {
-        // Add the PNGs to the Xcode target's asset catalog or copy them into the bundle.
-        let names = [
-            "rayman_a1", "rayman_b1", "rayman_c1", "rayman_d1",
-            "rayman_e1", "rayman_f1", "rayman_g1"
-        ]
-        for name in names {
-            if let image = UIImage(named: name)?.cgImage {
-                images[name] = image
-            } else if let url = Bundle.main.url(forResource: name, withExtension: "png"),
-                      let image = UIImage(contentsOfFile: url.path)?.cgImage {
-                images[name] = image
-            }
-        }
-    }
-
-    func texture(for region: AtlasRegion) -> SKTexture? {
-        guard let image = images[region.image] else { return nil }
-        let w = CGFloat(image.width)
-        let h = CGFloat(image.height)
         let pixelRect = CGRect(
-            x: region.rect.minX * w,
-            y: region.rect.minY * h,
-            width: region.rect.width * w,
-            height: region.rect.height * h
+            x: normRect.origin.x * width,
+            y: normRect.origin.y * height,
+            width: normRect.size.width * width,
+            height: normRect.size.height * height
         ).integral
-        guard let cropped = image.cropping(to: pixelRect) else { return nil }
-        return SKTexture(cgImage: cropped)
+
+        let bounds = CGRect(x: 0, y: 0, width: width, height: height)
+        let clamped = pixelRect.intersection(bounds)
+        guard !clamped.isNull, clamped.width > 2, clamped.height > 2 else { return nil }
+
+        guard let croppedCG = cgImage.cropping(to: clamped) else { return nil }
+        return UIImage(cgImage: croppedCG, scale: image.scale, orientation: image.imageOrientation)
     }
-}
-
-// MARK: - Player rig
-
-private final class RaymanRig: SKNode {
-    private let atlas = RaymanAtlas()
-    private let torso = SKSpriteNode()
-    private let head = SKSpriteNode()
-    private let hair = SKSpriteNode()
-    private let leftHand = SKSpriteNode()
-    private let rightHand = SKSpriteNode()
-    private let leftFoot = SKSpriteNode()
-    private let rightFoot = SKSpriteNode()
-    private var action: PlayerAction = .idle
-    private var animationTime: CGFloat = 0
-
-    // IMPORTANT:
-    // These are starter crop rectangles, not verified coordinates.
-    // Replace them with measured normalized rectangles from your exact PNGs.
-    // A region is (x, y, width, height), measured from the TOP-LEFT of the sheet.
-    private let regions: [String: AtlasRegion] = [
-        "head": AtlasRegion(image: "rayman_a1", rect: CGRect(x: 0.20, y: 0.08, width: 0.25, height: 0.24)),
-        "hair": AtlasRegion(image: "rayman_a1", rect: CGRect(x: 0.00, y: 0.00, width: 0.20, height: 0.18)),
-        "hand": AtlasRegion(image: "rayman_a1", rect: CGRect(x: 0.20, y: 0.50, width: 0.18, height: 0.18)),
-        "foot": AtlasRegion(image: "rayman_a1", rect: CGRect(x: 0.00, y: 0.78, width: 0.20, height: 0.18)),
-        "torso": AtlasRegion(image: "rayman_b1", rect: CGRect(x: 0.72, y: 0.65, width: 0.22, height: 0.25))
-    ]
-
-    override init() {
-        super.init()
-        addChild(torso)
-        addChild(head)
-        addChild(hair)
-        addChild(leftHand)
-        addChild(rightHand)
-        addChild(leftFoot)
-        addChild(rightFoot)
-        configureSprites()
-    }
-
-    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
-
-    private func configureSprites() {
-        func apply(_ node: SKSpriteNode, key: String, size: CGSize) {
-            if let region = regions[key], let texture = atlas.texture(for: region) {
-                node.texture = texture
-                node.size = size
-            } else {
-                // Visible fallback while atlas crop coordinates are being calibrated.
-                node.color = key == "head" ? .orange : .white
-                node.size = size
-            }
-        }
-        apply(torso, key: "torso", size: CGSize(width: 42, height: 42))
-        apply(head, key: "head", size: CGSize(width: 54, height: 45))
-        apply(hair, key: "hair", size: CGSize(width: 48, height: 30))
-        apply(leftHand, key: "hand", size: CGSize(width: 24, height: 24))
-        apply(rightHand, key: "hand", size: CGSize(width: 24, height: 24))
-        apply(leftFoot, key: "foot", size: CGSize(width: 28, height: 18))
-        apply(rightFoot, key: "foot", size: CGSize(width: 28, height: 18))
-        layoutRig()
-    }
-
-    private func layoutRig() {
-        torso.position = CGPoint(x: 0, y: 0)
-        head.position = CGPoint(x: 5, y: 31)
-        hair.position = CGPoint(x: -3, y: 54)
-        leftHand.position = CGPoint(x: -30, y: -3)
-        rightHand.position = CGPoint(x: 30, y: -3)
-        leftFoot.position = CGPoint(x: -13, y: -28)
-        rightFoot.position = CGPoint(x: 15, y: -28)
-    }
-
-    func setAction(_ newAction: PlayerAction) {
-        guard action != newAction else { return }
-        action = newAction
-        animationTime = 0
-    }
-
-    func update(_ dt: CGFloat, velocityX: CGFloat, onGround: Bool) {
-        animationTime += dt
-        let t = animationTime
-        let moving = abs(velocityX) > 8
-
-        switch action {
-        case .idle:
-            torso.yScale = 1 + sin(t * 3) * 0.025
-            head.position.y = 31 + sin(t * 3) * 1.5
-            hair.zRotation = sin(t * 2) * 0.04
-            leftHand.zRotation = 0
-            rightHand.zRotation = 0
-            leftFoot.zRotation = 0
-            rightFoot.zRotation = 0
-
-        case .walk, .run:
-            let speed: CGFloat = action == .run ? 15 : 9
-            let swing = sin(t * speed)
-            leftFoot.position.y = -28 + max(0, swing) * 10
-            rightFoot.position.y = -28 + max(0, -swing) * 10
-            leftFoot.zRotation = swing * 0.35
-            rightFoot.zRotation = -swing * 0.35
-            leftHand.zRotation = -swing * 0.45
-            rightHand.zRotation = swing * 0.45
-            torso.yScale = 1 + abs(swing) * 0.035
-
-        case .jump, .fall:
-            leftFoot.position.y = -20
-            rightFoot.position.y = -22
-            leftFoot.zRotation = -0.35
-            rightFoot.zRotation = 0.35
-            leftHand.zRotation = -0.7
-            rightHand.zRotation = 0.7
-            hair.zRotation = -0.15
-
-        case .fly:
-            hair.zRotation = sin(t * 24) * 0.55
-            hair.yScale = 1.15
-            leftHand.zRotation = -0.8
-            rightHand.zRotation = 0.8
-            leftFoot.zRotation = -0.2
-            rightFoot.zRotation = 0.2
-
-        case .punch:
-            rightHand.position = CGPoint(x: 48, y: 2)
-            rightHand.xScale = 1.5
-            leftHand.zRotation = -0.4
-
-        case .crouch, .prone:
-            torso.yScale = 0.65
-            head.position.y = action == .prone ? 5 : 17
-            hair.position.y = action == .prone ? 25 : 37
-            leftFoot.position.y = -20
-            rightFoot.position.y = -20
-
-        case .landing:
-            torso.yScale = 0.72 + min(0.28, t * 2)
-            leftFoot.position.y = -28
-            rightFoot.position.y = -28
-        }
-        if action != .punch {
-            rightHand.position = CGPoint(x: 30, y: -3)
-            rightHand.xScale = 1
-        }
-        if action != .fly {
-            hair.yScale = 1
-        }
-        if !onGround && action == .idle {
-            setAction(.fall)
-        }
-        _ = moving
-    }
-}
-
-// MARK: - Game scene
-
-private final class RaymanScene: SKScene {
-    private let player = RaymanRig()
-    private let ground = SKShapeNode()
-    private let backgroundNode = SKSpriteNode(color: SKColor(red: 0.35, green: 0.72, blue: 0.92, alpha: 1), size: .zero)
-    private var controls = Controls()
-    private var lastUpdate: TimeInterval = 0
-    private var velocity = CGVector(dx: 0, dy: 0)
-    private var onGround = true
-    private var facing: CGFloat = 1
-    private let gravity: CGFloat = -1450
-    private let groundY: CGFloat = 90
-    private var worldOffset: CGFloat = 0
-
-    override func didMove(to view: SKView) {
-        backgroundColor = SKColor(red: 0.40, green: 0.76, blue: 0.94, alpha: 1)
-        backgroundNode.size = CGSize(width: size.width * 3, height: size.height)
-        backgroundNode.position = CGPoint(x: size.width / 2, y: size.height / 2)
-        backgroundNode.zPosition = -20
-        addChild(backgroundNode)
-
-        ground.path = CGPath(rect: CGRect(x: -5000, y: 0, width: 12000, height: groundY), transform: nil)
-        ground.fillColor = SKColor(red: 0.25, green: 0.58, blue: 0.22, alpha: 1)
-        ground.strokeColor = .clear
-        ground.zPosition = -1
-        addChild(ground)
-
-        player.position = CGPoint(x: size.width * 0.28, y: groundY + 45)
-        player.zPosition = 10
-        addChild(player)
-        addPlatforms()
-    }
-
-    private func addPlatforms() {
-        for i in 0..<8 {
-            let platform = SKShapeNode(rectOf: CGSize(width: 115, height: 18), cornerRadius: 8)
-            platform.fillColor = SKColor(red: 0.48, green: 0.30, blue: 0.15, alpha: 1)
-            platform.strokeColor = .clear
-            platform.position = CGPoint(x: CGFloat(i) * 230 + 170, y: groundY + 120 + CGFloat(i % 3) * 38)
-            platform.zPosition = 1
-            platform.name = "platform"
-            addChild(platform)
-        }
-    }
-
-    func setControls(_ value: Controls) { controls = value }
-
-    override func update(_ currentTime: TimeInterval) {
-        let dt: CGFloat
-        if lastUpdate == 0 { dt = 1.0 / 60.0 }
-        else { dt = CGFloat(min(1.0 / 30.0, currentTime - lastUpdate)) }
-        lastUpdate = currentTime
-        simulate(dt)
-    }
-
-    private func simulate(_ dt: CGFloat) {
-        let acceleration: CGFloat = 1900
-        let maxSpeed: CGFloat = controls.right || controls.left ? 285 : 0
-
-        if controls.left {
-            velocity.dx = max(velocity.dx - acceleration * dt, -maxSpeed)
-            facing = -1
-        } else if controls.right {
-            velocity.dx = min(velocity.dx + acceleration * dt, maxSpeed)
-            facing = 1
-        } else {
-            velocity.dx *= pow(0.0008, dt)
-            if abs(velocity.dx) < 5 { velocity.dx = 0 }
-        }
-
-        if controls.jump && onGround {
-            velocity.dy = 590
-            onGround = false
-        }
-
-        if controls.fly && !onGround {
-            // Gentle lift while held; release to resume normal falling.
-            velocity.dy = max(velocity.dy, 105)
-        }
-
-        velocity.dy += gravity * dt
-        player.position.x += velocity.dx * dt
-        player.position.y += velocity.dy * dt
-
-        // Simple ground collision.
-        if player.position.y <= groundY + 44 {
-            if !onGround && velocity.dy < -120 {
-                player.setAction(.landing)
-            }
-            player.position.y = groundY + 44
-            velocity.dy = 0
-            onGround = true
-        } else {
-            onGround = false
-        }
-
-        // Platform collision from above.
-        for node in children where node.name == "platform" {
-            let p = node.position
-            let withinX = abs(player.position.x - p.x) < 56
-            let crossedTop = player.position.y - 44 <= p.y + 9 &&
-                             player.position.y - 44 >= p.y - 16 &&
-                             velocity.dy <= 0
-            if withinX && crossedTop {
-                player.position.y = p.y + 9 + 44
-                velocity.dy = 0
-                onGround = true
-            }
-        }
-
-        if player.position.x > size.width * 0.62 {
-            let shift = (player.position.x - size.width * 0.62)
-            player.position.x -= shift
-            worldOffset += shift
-            for node in children where node !== player && node !== ground && node !== backgroundNode {
-                node.position.x -= shift
-            }
-            backgroundNode.position.x -= shift * 0.12
-        }
-        player.xScale = facing
-
-        let action: PlayerAction
-        if controls.prone && onGround { action = .prone }
-        else if controls.crouch && onGround { action = .crouch }
-        else if controls.punch { action = .punch }
-        else if controls.fly && !onGround { action = .fly }
-        else if !onGround { action = velocity.dy > 0 ? .jump : .fall }
-        else if abs(velocity.dx) > 180 { action = .run }
-        else if abs(velocity.dx) > 8 { action = .walk }
-        else { action = .idle }
-
-        player.setAction(action)
-        player.update(dt, velocityX: velocity.dx, onGround: onGround)
-
-        // Jump is edge-triggered by the UI controller.
-        if !controls.jump { /* ready for next press */ }
-    }
-}
-
-// MARK: - Touch controls
-
-private final class GameButton: UIButton {
-    let controlName: String
-    init(_ title: String, controlName: String) {
-        self.controlName = controlName
-        super.init(frame: .zero)
-        setTitle(title, for: .normal)
-        titleLabel?.font = .boldSystemFont(ofSize: 20)
-        backgroundColor = UIColor.black.withAlphaComponent(0.38)
-        layer.borderColor = UIColor.white.withAlphaComponent(0.65).cgColor
-        layer.borderWidth = 2
-        layer.cornerRadius = 30
-        setTitleColor(.white, for: .normal)
-        isExclusiveTouch = false
-    }
-    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 }
 
 final class ViewController: UIViewController {
-    private let skView = SKView()
-    private let scene = RaymanScene(size: CGSize(width: 844, height: 390))
-    private var controls = Controls()
-    private var jumpWasDown = false
+    // World and game loop
+    private var displayLink: CADisplayLink?
+    private var lastTimestamp: CFTimeInterval = 0
 
-    override var prefersHomeIndicatorAutoHidden: Bool { true }
+    // Larger scrolling room and entities
+    private let roomBackground = UIView()
+    private let worldContainer = UIView()
+    private let floorView = UIView()
+    private let platformView = UIView()
+    private let upperPlatformView = UIView()
+    private let hazardTargetView = UIView()
+    private let attackSpriteView = UIImageView()
+    private let fullHeightInflateView = UIImageView()
+
+    // HUD
+    private let statusContainer = UIView()
+    private let portraitView = UIImageView()
+    private let statusLabel = UILabel()
+
+    // Composite Rayman rig container and body parts
+    private let characterRigView = UIView()
+    private let torsoView = UIImageView()
+    private let headView = UIImageView()
+    private let hairView = UIImageView()
+    private let eyesView = UIImageView()
+    private let frontHandView = UIImageView()
+    private let backHandView = UIImageView()
+    private let frontFootView = UIImageView()
+    private let backFootView = UIImageView()
+    private let deathBallView = UIImageView()
+
+    // Left virtual stick
+    private let stickBaseView = UIView()
+    private let stickKnobView = UIView()
+    private var stickActiveTouch: UITouch?
+    private var stickInputX: CGFloat = 0 // -1.0 ... +1.0
+    private let stickMaxRadius: CGFloat = 44
+
+    // Right action buttons
+    private let jumpButton = UIButton(type: .system)
+    private let attackButton = UIButton(type: .system)
+    private let resetButton = UIButton(type: .system)
+
+    // Player physics and state
+    private var worldWidth: CGFloat = 1200
+    private var cameraOffsetX: CGFloat = 0
+    private var playerPos: CGPoint = .zero
+    private var playerVel: CGPoint = .zero
+    private var facingRight: Bool = true
+    private var isGrounded: Bool = false
+    private var isJumpHeld: Bool = false
+    private var isGliding: Bool = false
+    private var isInflatingFullHeight: Bool = false
+    private var isDeadBall: Bool = false
+    private var inflateTimer: CGFloat = 0
+    private var attackTimer: CGFloat = 0
+    private var hitFlashTimer: CGFloat = 0
+    private var animPhase: CGFloat = 0
+
+    private let playerSize = CGSize(width: 72, height: 88)
+    private let moveSpeed: CGFloat = 250
+    private let jumpVelocity: CGFloat = -550
+    private let gravity: CGFloat = 1350
+    private let glideGravity: CGFloat = 340
+    private let maxGlideFallSpeed: CGFloat = 115
+    private let attackDuration: CGFloat = 0.24
+    private let fullHeightInflateDuration: CGFloat = 0.80
+
+    // Loaded sheets and cropped parts
+    private var sheetA: UIImage?
+    private var sheetF: UIImage?
+    private var sheetG: UIImage?
+    private var uiBarPortrait: UIImage?
+
+    private var torsoSprite: UIImage?
+    private var headSprite: UIImage?
+    private var hairSprite: UIImage?
+    
+    private let sheetAFileName = "sheetA"
+    private let sheetFFileName = "sheetF"
+    private let sheetGFileName = "sheetG"
+    private let uiBarPortraitFileName = "uiBarPortrait"
+
+    private var handSprite: UIImage?
+    private var footSprite: UIImage?
+    private var eyesSprite: UIImage?
+    private var attackSprite: UIImage?
+    private var inflateSprite: UIImage?
+    private var deathBallSprite: UIImage?
+    private var spritesLoaded = false
+
+    private enum Crop {
+        static let torso = CGRect(x: 0.05, y: 0.40, width: 0.18, height: 0.30)
+        static let head = CGRect(x: 0.05, y: 0.10, width: 0.18, height: 0.25)
+        static let hair = CGRect(x: 0.25, y: 0.10, width: 0.20, height: 0.20)
+        static let hand = CGRect(x: 0.05, y: 0.10, width: 0.08, height: 0.12)
+        static let foot = CGRect(x: 0.15, y: 0.10, width: 0.10, height: 0.10)
+        static let eyes = CGRect(x: 0.30, y: 0.10, width: 0.10, height: 0.08)
+        static let attack = CGRect(x: 0.05, y: 0.10, width: 0.12, height: 0.12)
+        static let inflate = CGRect(x: 0.30, y: 0.10, width: 0.30, height: 0.40)
+        static let deathBall = CGRect(x: 0.65, y: 0.10, width: 0.15, height: 0.20)
+    }
+
+    private enum PlaceholderShape {
+        case rect
+        case roundedRect
+        case ellipse
+    }
+
+    private let torsoSize = CGSize(width: 34, height: 38)
+    private let headSize = CGSize(width: 36, height: 32)
+    private let eyesSize = CGSize(width: 18, height: 12)
+    private let hairSize = CGSize(width: 44, height: 22)
+    private let handSize = CGSize(width: 20, height: 20)
+    private let footSize = CGSize(width: 24, height: 16)
+    private let ballRadius: CGFloat = 28
+    private let footHalfWidth: CGFloat = 20
+    private let inflateMaxScale: CGFloat = 1.65
+
+    private let bgGradient = CAGradientLayer()
+    private var worldBuilt = false
+    private var platformRects: [CGRect] = []
+    private var hazardActive = true
+    private var glidePhase: CGFloat = 0
+    private var ballAngle: CGFloat = 0
+    private var stickHomeCenter: CGPoint = .zero
+    private var lastStatusText = ""
+
+    override var prefersStatusBarHidden: Bool { true }
+    override var shouldAutorotate: Bool { true }
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .landscape }
+
+    deinit {
+        displayLink?.invalidate()
+    }
 
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .black
-        skView.ignoresSiblingOrder = true
-        skView.isMultipleTouchEnabled = true
-        skView.presentScene(scene)
-        view.addSubview(skView)
-        skView.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            skView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            skView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            skView.topAnchor.constraint(equalTo: view.topAnchor),
-            skView.bottomAnchor.constraint(equalTo: view.bottomAnchor)
-        ])
-        buildControls()
-    }
+        view.isMultipleTouchEnabled = true
 
-    private func buildControls() {
-        addButton("◀", name: "left", frame: CGRect(x: 24, y: 0, width: 64, height: 64))
-        addButton("▶", name: "right", frame: CGRect(x: 98, y: 0, width: 64, height: 64))
-        addButton("JUMP", name: "jump", frame: CGRect(x: 0, y: 0, width: 76, height: 58))
-        addButton("FLY", name: "fly", frame: CGRect(x: 0, y: 0, width: 66, height: 58))
-        addButton("HIT", name: "punch", frame: CGRect(x: 0, y: 0, width: 66, height: 58))
-        addButton("↓", name: "crouch", frame: CGRect(x: 0, y: 0, width: 58, height: 58))
-        addButton("PRONE", name: "prone", frame: CGRect(x: 0, y: 0, width: 72, height: 58))
-        layoutButtons()
-    }
-
-    private var buttons: [GameButton] = []
-
-    private func addButton(_ title: String, name: String, frame: CGRect) {
-        let button = GameButton(title, controlName: name)
-        button.frame = frame
-        button.addTarget(self, action: #selector(buttonDown(_:)), for: [.touchDown, .touchDragEnter])
-        button.addTarget(self, action: #selector(buttonUp(_:)), for: [.touchUpInside, .touchUpOutside, .touchCancel, .touchDragExit])
-        view.addSubview(button)
-        buttons.append(button)
-    }
-
-    private func layoutButtons() {
-        guard buttons.count == 7 else { return }
-        let safe = view.safeAreaInsets
-        buttons[0].frame.origin = CGPoint(x: 24, y: view.bounds.height - safe.bottom - 82)
-        buttons[1].frame.origin = CGPoint(x: 98, y: view.bounds.height - safe.bottom - 82)
-        buttons[2].frame.origin = CGPoint(x: view.bounds.width - 92, y: view.bounds.height - safe.bottom - 82)
-        buttons[3].frame.origin = CGPoint(x: view.bounds.width - 166, y: view.bounds.height - safe.bottom - 148)
-        buttons[4].frame.origin = CGPoint(x: view.bounds.width - 166, y: view.bounds.height - safe.bottom - 72)
-        buttons[5].frame.origin = CGPoint(x: view.bounds.width - 238, y: view.bounds.height - safe.bottom - 72)
-        buttons[6].frame.origin = CGPoint(x: view.bounds.width - 246, y: view.bounds.height - safe.bottom - 142)
+        loadSpriteSheets()
+        buildHierarchy()
+        applySprites()
+        configureHUD()
     }
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
-        layoutButtons()
-        scene.size = skView.bounds.size
+        guard view.bounds.width > 0, view.bounds.height > 0 else { return }
+        roomBackground.frame = view.bounds
+        bgGradient.frame = roomBackground.bounds
+        layoutHUD()
+        layoutWorld()
     }
 
-    @objc private func buttonDown(_ sender: GameButton) {
-        setControl(sender.controlName, pressed: true)
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        startDisplayLink()
     }
 
-    @objc private func buttonUp(_ sender: GameButton) {
-        setControl(sender.controlName, pressed: false)
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        stopDisplayLink()
     }
 
-    private func setControl(_ name: String, pressed: Bool) {
-        switch name {
-        case "left": controls.left = pressed
-        case "right": controls.right = pressed
-        case "jump":
-            // Trigger a single jump on press, not continuously while held.
-            if pressed && !jumpWasDown { controls.jump = true }
-            if !pressed { controls.jump = false }
-            jumpWasDown = pressed
-        case "fly": controls.fly = pressed
-        case "punch": controls.punch = pressed
-        case "crouch": controls.crouch = pressed
-        case "prone": controls.prone = pressed
-        default: break
+    // MARK: - Sprites
+
+    private func loadPNG(named name: String) -> UIImage? {
+        if let path = Bundle.main.path(forResource: name, ofType: "png"),
+           let image = UIImage(contentsOfFile: path) {
+            return image
         }
-        scene.setControls(controls)
+        return UIImage(named: name)
+    }
+
+    private func loadSpriteSheets() {
+        guard !spritesLoaded else { return }
+        spritesLoaded = true
+
+        sheetA = loadPNG(named: sheetAFileName)
+        sheetF = loadPNG(named: sheetFFileName)
+        sheetG = loadPNG(named: sheetGFileName)
+        uiBarPortrait = loadPNG(named: uiBarPortraitFileName)
+
+        func crop(_ sheet: UIImage?, _ rect: CGRect) -> UIImage? {
+            guard let sheet = sheet else { return nil }
+            return SpriteSheetCropper.cropNormalized(image: sheet, normRect: rect)
+        }
+
+        let purple = UIColor(red: 0.55, green: 0.25, blue: 0.78, alpha: 1)
+        let beige = UIColor(red: 0.96, green: 0.84, blue: 0.68, alpha: 1)
+        let yellow = UIColor(red: 0.98, green: 0.85, blue: 0.20, alpha: 1)
+
+        torsoSprite = crop(sheetA, Crop.torso)
+            ?? makePlaceholder(size: torsoSize, color: purple, shape: .roundedRect)
+        headSprite = crop(sheetA, Crop.head)
+            ?? makePlaceholder(size: headSize, color: beige, shape: .roundedRect)
+        hairSprite = crop(sheetA, Crop.hair)
+            ?? makePlaceholder(size: hairSize, color: yellow, shape: .roundedRect)
+
+        handSprite = crop(sheetF, Crop.hand)
+            ?? makePlaceholder(size: handSize, color: beige, shape: .ellipse)
+        footSprite = crop(sheetF, Crop.foot)
+            ?? makePlaceholder(size: footSize, color: yellow, shape: .roundedRect)
+        eyesSprite = crop(sheetF, Crop.eyes) ?? makeEyesPlaceholder(size: eyesSize)
+
+        attackSprite = crop(sheetG, Crop.attack)
+            ?? makePlaceholder(size: CGSize(width: 40, height: 40),
+                               color: UIColor(white: 1, alpha: 0.9), shape: .ellipse)
+        inflateSprite = crop(sheetG, Crop.inflate)
+            ?? makePlaceholder(size: CGSize(width: 120, height: 140),
+                               color: UIColor(red: 1, green: 0.55, blue: 0.75, alpha: 0.8), shape: .ellipse)
+        deathBallSprite = crop(sheetG, Crop.deathBall)
+            ?? makePlaceholder(size: CGSize(width: 56, height: 56),
+                               color: UIColor(red: 0.42, green: 0.30, blue: 0.62, alpha: 1), shape: .ellipse)
+
+        if uiBarPortrait == nil {
+            uiBarPortrait = makePlaceholder(size: CGSize(width: 40, height: 40), color: beige, shape: .ellipse)
+        }
+
+        sheetA = nil
+        sheetF = nil
+        sheetG = nil
+    }
+
+    private func makePlaceholder(size: CGSize, color: UIColor, shape: PlaceholderShape) -> UIImage {
+        let renderer = UIGraphicsImageRenderer(size: size)
+        return renderer.image { _ in
+            let rect = CGRect(origin: .zero, size: size).insetBy(dx: 1, dy: 1)
+            let path: UIBezierPath
+            switch shape {
+            case .rect:
+                path = UIBezierPath(rect: rect)
+            case .roundedRect:
+                path = UIBezierPath(roundedRect: rect, cornerRadius: min(size.width, size.height) * 0.3)
+            case .ellipse:
+                path = UIBezierPath(ovalIn: rect)
+            }
+            color.setFill()
+            path.fill()
+            UIColor(white: 0, alpha: 0.4).setStroke()
+            path.lineWidth = 2
+            path.stroke()
+        }
+    }
+
+    private func makeEyesPlaceholder(size: CGSize) -> UIImage {
+        let renderer = UIGraphicsImageRenderer(size: size)
+        return renderer.image { ctx in
+            let rect = CGRect(origin: .zero, size: size)
+            UIColor.white.setFill()
+            ctx.cgContext.fillEllipse(in: rect.insetBy(dx: 0.5, dy: 0.5))
+            UIColor.black.setFill()
+            let r: CGFloat = 2.5
+            ctx.cgContext.fillEllipse(in: CGRect(x: size.width * 0.3 - r, y: size.height / 2 - r, width: r * 2, height: r * 2))
+            ctx.cgContext.fillEllipse(in: CGRect(x: size.width * 0.7 - r, y: size.height / 2 - r, width: r * 2, height: r * 2))
+        }
+    }
+
+    private func configureImageView(_ imageView: UIImageView, image: UIImage?, size: CGSize) {
+        imageView.image = image
+        imageView.contentMode = .scaleToFill
+        imageView.bounds = CGRect(origin: .zero, size: size)
+        imageView.isUserInteractionEnabled = false
+    }
+
+    private func applySprites() {
+        configureImageView(torsoView, image: torsoSprite, size: torsoSize)
+        configureImageView(headView, image: headSprite, size: headSize)
+        configureImageView(hairView, image: hairSprite, size: hairSize)
+        configureImageView(eyesView, image: eyesSprite, size: eyesSize)
+        configureImageView(frontHandView, image: handSprite, size: handSize)
+        configureImageView(backHandView, image: handSprite, size: handSize)
+        configureImageView(frontFootView, image: footSprite, size: footSize)
+        configureImageView(backFootView, image: footSprite, size: footSize)
+        configureImageView(deathBallView, image: deathBallSprite, size: CGSize(width: ballRadius * 2, height: ballRadius * 2))
+        configureImageView(attackSpriteView, image: attackSprite, size: CGSize(width: 40, height: 40))
+        configureImageView(fullHeightInflateView, image: inflateSprite, size: playerSize)
+        portraitView.image = uiBarPortrait
+        portraitView.contentMode = .scaleAspectFit
+    }
+
+    // MARK: - Setup
+
+    private func buildHierarchy() {
+        bgGradient.colors = [
+            UIColor(red: 0.45, green: 0.68, blue: 0.92, alpha: 1).cgColor,
+            UIColor(red: 0.85, green: 0.93, blue: 1.0, alpha: 1).cgColor
+        ]
+        roomBackground.layer.addSublayer(bgGradient)
+        roomBackground.isUserInteractionEnabled = false
+        view.addSubview(roomBackground)
+
+        worldContainer.isUserInteractionEnabled = false
+        view.addSubview(worldContainer)
+
+        floorView.backgroundColor = UIColor(red: 0.42, green: 0.30, blue: 0.20, alpha: 1)
+        platformView.backgroundColor = UIColor(red: 0.72, green: 0.58, blue: 0.38, alpha: 1)
+        upperPlatformView.backgroundColor = UIColor(red: 0.62, green: 0.70, blue: 0.40, alpha: 1)
+        hazardTargetView.backgroundColor = UIColor(red: 0.88, green: 0.15, blue: 0.18, alpha: 1)
+        hazardTargetView.layer.cornerRadius = 6
+        platformView.layer.cornerRadius = 4
+        upperPlatformView.layer.cornerRadius = 4
+
+        worldContainer.addSubview(floorView)
+        worldContainer.addSubview(platformView)
+        worldContainer.addSubview(upperPlatformView)
+        worldContainer.addSubview(hazardTargetView)
+        worldContainer.addSubview(fullHeightInflateView)
+        worldContainer.addSubview(characterRigView)
+        worldContainer.addSubview(deathBallView)
+        worldContainer.addSubview(attackSpriteView)
+
+        characterRigView.isUserInteractionEnabled = false
+        characterRigView.bounds = CGRect(origin: .zero, size: playerSize)
+        characterRigView.addSubview(backHandView)
+        characterRigView.addSubview(backFootView)
+        characterRigView.addSubview(torsoView)
+        characterRigView.addSubview(headView)
+        characterRigView.addSubview(eyesView)
+        characterRigView.addSubview(hairView)
+        characterRigView.addSubview(frontFootView)
+        characterRigView.addSubview(frontHandView)
+
+        deathBallView.isHidden = true
+        attackSpriteView.isHidden = true
+        fullHeightInflateView.isHidden = true
+    }
+
+    private func configureHUD() {
+        statusContainer.backgroundColor = UIColor(white: 0, alpha: 0.35)
+        statusContainer.layer.cornerRadius = 10
+        statusContainer.isUserInteractionEnabled = false
+        view.addSubview(statusContainer)
+
+        portraitView.frame = CGRect(x: 6, y: 6, width: 40, height: 40)
+        statusContainer.addSubview(portraitView)
+
+        statusLabel.frame = CGRect(x: 52, y: 6, width: 118, height: 40)
+        statusLabel.textColor = .white
+        statusLabel.font = UIFont.boldSystemFont(ofSize: 13)
+        statusLabel.numberOfLines = 2
+        statusContainer.addSubview(statusLabel)
+
+        stickBaseView.bounds = CGRect(x: 0, y: 0, width: 110, height: 110)
+        stickBaseView.backgroundColor = UIColor(white: 1, alpha: 0.18)
+        stickBaseView.layer.cornerRadius = 55
+        stickBaseView.layer.borderWidth = 2
+        stickBaseView.layer.borderColor = UIColor(white: 1, alpha: 0.5).cgColor
+        stickBaseView.isUserInteractionEnabled = false
+        stickBaseView.alpha = 0.5
+        view.addSubview(stickBaseView)
+
+        stickKnobView.bounds = CGRect(x: 0, y: 0, width: 50, height: 50)
+        stickKnobView.backgroundColor = UIColor(white: 1, alpha: 0.7)
+        stickKnobView.layer.cornerRadius = 25
+        stickKnobView.center = CGPoint(x: 55, y: 55)
+        stickKnobView.isUserInteractionEnabled = false
+        stickBaseView.addSubview(stickKnobView)
+
+        styleButton(jumpButton, title: "Прыжок", color: UIColor(red: 0.2, green: 0.7, blue: 0.3, alpha: 1))
+        styleButton(attackButton, title: "Атака", color: UIColor(red: 0.9, green: 0.4, blue: 0.2, alpha: 1))
+        styleButton(resetButton, title: "Сброс", color: UIColor(red: 0.3, green: 0.3, blue: 0.7, alpha: 1))
+
+        jumpButton.addTarget(self, action: #selector(jumpDown), for: .touchDown)
+        jumpButton.addTarget(self, action: #selector(jumpUp), for: [.touchUpInside, .touchUpOutside, .touchCancel])
+        attackButton.addTarget(self, action: #selector(attackDown), for: .touchDown)
+        resetButton.addTarget(self, action: #selector(resetTapped), for: .touchUpInside)
+
+        view.addSubview(jumpButton)
+        view.addSubview(attackButton)
+        view.addSubview(resetButton)
+    }
+
+    private func styleButton(_ button: UIButton, title: String, color: UIColor) {
+        button.setTitle(title, for: .normal)
+        button.setTitleColor(.white, for: .normal)
+        button.titleLabel?.font = UIFont.boldSystemFont(ofSize: 15)
+        button.backgroundColor = color.withAlphaComponent(0.65)
+        button.layer.borderWidth = 2
+        button.layer.borderColor = UIColor(white: 1, alpha: 0.6).cgColor
+    }
+
+    private func layoutHUD() {
+        let safe = view.safeAreaInsets
+        let w = view.bounds.width
+        let h = view.bounds.height
+
+        statusContainer.frame = CGRect(x: safe.left + 12, y: safe.top + 8, width: 176, height: 52)
+
+        stickHomeCenter = CGPoint(x: safe.left + 90, y: h - safe.bottom - 80)
+        if stickActiveTouch == nil {
+            stickBaseView.center = stickHomeCenter
+        }
+
+        let jumpSize: CGFloat = 76
+        jumpButton.frame = CGRect(x: w - safe.right - 24 - jumpSize,
+                                  y: h - safe.bottom - 24 - jumpSize,
+                                  width: jumpSize, height: jumpSize)
+        jumpButton.layer.cornerRadius = jumpSize / 2
+
+        let attackSize: CGFloat = 70
+        attackButton.frame = CGRect(x: jumpButton.frame.minX - 16 - attackSize,
+                                    y: jumpButton.frame.minY + 22,
+                                    width: attackSize, height: attackSize)
+        attackButton.layer.cornerRadius = attackSize / 2
+
+        resetButton.frame = CGRect(x: w - safe.right - 12 - 72, y: safe.top + 10, width: 72, height: 36)
+        resetButton.layer.cornerRadius = 18
+    }
+
+    private func layoutWorld() {
+        let h = view.bounds.height
+        let floorHeight: CGFloat = 56
+        let floorTop = h - floorHeight
+
+        worldContainer.frame = CGRect(x: -cameraOffsetX, y: 0, width: worldWidth, height: h)
+        floorView.frame = CGRect(x: 0, y: floorTop, width: worldWidth, height: floorHeight)
+        platformView.frame = CGRect(x: 380, y: floorTop - 92, width: 220, height: 16)
+        upperPlatformView.frame = CGRect(x: 640, y: floorTop - 184, width: 200, height: 16)
+        hazardTargetView.frame = CGRect(x: 960, y: floorTop - 36, width: 56, height: 36)
+        platformRects = [platformView.frame, upperPlatformView.frame]
+
+        if !worldBuilt {
+            worldBuilt = true
+            resetGame()
+        }
+    }
+
+    // MARK: - Display link
+
+    private func startDisplayLink() {
+        guard displayLink == nil else { return }
+        let proxy = DisplayLinkProxy(target: self)
+        let link = CADisplayLink(target: proxy, selector: #selector(DisplayLinkProxy.tick(_:)))
+        link.preferredFramesPerSecond = 60
+        link.add(to: .main, forMode: .common)
+        displayLink = link
+        lastTimestamp = 0
+    }
+
+    private func stopDisplayLink() {
+        displayLink?.invalidate()
+        displayLink = nil
+        lastTimestamp = 0
+    }
+
+    fileprivate func step(_ link: CADisplayLink) {
+        var dt: CFTimeInterval = 1.0 / 60.0
+        if lastTimestamp != 0 {
+            dt = link.timestamp - lastTimestamp
+        }
+        lastTimestamp = link.timestamp
+        dt = min(max(dt, 0), 1.0 / 30.0)
+        update(dt: CGFloat(dt))
+    }
+
+    // MARK: - Controls
+
+    @objc private func jumpDown() {
+        isJumpHeld = true
+        if isGrounded && !isDeadBall && !isInflatingFullHeight {
+            playerVel.y = jumpVelocity
+            isGrounded = false
+        }
+    }
+
+    @objc private func jumpUp() {
+        isJumpHeld = false
+        if !isDeadBall && !isInflatingFullHeight && playerVel.y < jumpVelocity * 0.45 {
+            playerVel.y *= 0.5
+        }
+    }
+
+    @objc private func attackDown() {
+        guard !isDeadBall, !isInflatingFullHeight, attackTimer <= 0 else { return }
+        attackTimer = attackDuration
+    }
+
+    @objc private func resetTapped() {
+        resetGame()
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        for touch in touches {
+            guard stickActiveTouch == nil else { break }
+            let p = touch.location(in: view)
+            if p.x < view.bounds.width * 0.5 && p.y > view.bounds.height * 0.25 {
+                stickActiveTouch = touch
+                let safe = view.safeAreaInsets
+                let cx = min(max(p.x, safe.left + 55), view.bounds.width * 0.5)
+                let cy = min(max(p.y, view.bounds.height * 0.25 + 55), view.bounds.height - safe.bottom - 55)
+                stickBaseView.center = CGPoint(x: cx, y: cy)
+                stickBaseView.alpha = 0.9
+                updateStick(with: touch)
+            }
+        }
+        super.touchesBegan(touches, with: event)
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if let active = stickActiveTouch, touches.contains(active) {
+            updateStick(with: active)
+        }
+        super.touchesMoved(touches, with: event)
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if let active = stickActiveTouch, touches.contains(active) {
+            releaseStick()
+        }
+        super.touchesEnded(touches, with: event)
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        if let active = stickActiveTouch, touches.contains(active) {
+            releaseStick()
+        }
+        super.touchesCancelled(touches, with: event)
+    }
+
+    private func updateStick(with touch: UITouch) {
+        let p = touch.location(in: view)
+        var dx = p.x - stickBaseView.center.x
+        var dy = p.y - stickBaseView.center.y
+        let dist = hypot(dx, dy)
+        if dist > stickMaxRadius {
+            let k = stickMaxRadius / dist
+            dx *= k
+            dy *= k
+        }
+        stickKnobView.center = CGPoint(x: stickBaseView.bounds.width / 2 + dx,
+                                       y: stickBaseView.bounds.height / 2 + dy)
+        let raw = dx / stickMaxRadius
+        stickInputX = abs(raw) < 0.12 ? 0 : raw
+    }
+
+    private func releaseStick() {
+        stickActiveTouch = nil
+        stickInputX = 0
+        stickKnobView.center = CGPoint(x: stickBaseView.bounds.width / 2, y: stickBaseView.bounds.height / 2)
+        stickBaseView.center = stickHomeCenter
+        stickBaseView.alpha = 0.5
+    }
+
+    // MARK: - State
+
+    private func resetGame() {
+        playerPos = CGPoint(x: 80, y: groundY)
+        playerVel = .zero
+        facingRight = true
+        isGrounded = true
+        isGliding = false
+        isInflatingFullHeight = false
+        isDeadBall = false
+        inflateTimer = 0
+        attackTimer = 0
+        hitFlashTimer = 0
+        animPhase = 0
+        glidePhase = 0
+        ballAngle = 0
+        hazardActive = true
+        hazardTargetView.alpha = 1
+        cameraOffsetX = 0
+        setBodyHidden(false)
+        deathBallView.isHidden = true
+        attackSpriteView.isHidden = true
+        fullHeightInflateView.isHidden = true
+        characterRigView.transform = .identity
+        characterRigView.alpha = 1
+        lastStatusText = ""
+        updateRig(dt: 0)
+        updateCamera(dt: 1)
+        updateStatus()
+    }
+
+    private var groundY: CGFloat {
+        return floorView.frame.minY
+    }
+
+    private func setBodyHidden(_ hidden: Bool) {
+        torsoView.isHidden = hidden
+        headView.isHidden = hidden
+        hairView.isHidden = hidden
+        eyesView.isHidden = hidden
+        frontHandView.isHidden = hidden
+        backHandView.isHidden = hidden
+        frontFootView.isHidden = hidden
+        backFootView.isHidden = hidden
+    }
+
+    private func startInflate() {
+        isInflatingFullHeight = true
+        inflateTimer = 0
+        isGliding = false
+        isGrounded = false
+        attackTimer = 0
+        hitFlashTimer = 0.4
+        playerVel = CGPoint(x: 0, y: -40)
+        fullHeightInflateView.isHidden = false
+    }
+
+    private func becomeBall() {
+        isInflatingFullHeight = false
+        isDeadBall = true
+        isGrounded = false
+        ballAngle = 0
+        playerVel = CGPoint(x: facingRight ? -160 : 160, y: -380)
+        setBodyHidden(true)
+        characterRigView.transform = .identity
+        characterRigView.alpha = 1
+        fullHeightInflateView.isHidden = true
+        attackSpriteView.isHidden = true
+        deathBallView.isHidden = false
+    }
+
+    // MARK: - Physics
+
+    private func landingSurface(prevBottom: CGFloat, newBottom: CGFloat, centerX: CGFloat, halfWidth: CGFloat) -> CGFloat? {
+        var best: CGFloat?
+        let ground = groundY
+        if newBottom >= ground {
+            best = ground
+        }
+        for rect in platformRects {
+            guard centerX + halfWidth > rect.minX, centerX - halfWidth < rect.maxX else { continue }
+            if prevBottom <= rect.minY + 1 && newBottom >= rect.minY {
+                if let current = best {
+                    if rect.minY < current { best = rect.minY }
+                } else {
+                    best = rect.minY
+                }
+            }
+        }
+        return best
+    }
+
+    private func attackProgress() -> CGFloat {
+        guard attackTimer > 0 else { return 0 }
+        let t = 1 - attackTimer / attackDuration
+        return sin(t * .pi)
+    }
+
+    private func fistWorldCenter() -> CGPoint {
+        let dir: CGFloat = facingRight ? 1 : -1
+        let p = attackProgress()
+        return CGPoint(x: playerPos.x + dir * (22 + 75 * p),
+                       y: playerPos.y - playerSize.height / 2 + 6)
+    }
+
+    private func update(dt: CGFloat) {
+        guard worldBuilt else { return }
+
+        if hitFlashTimer > 0 { hitFlashTimer = max(0, hitFlashTimer - dt) }
+        if attackTimer > 0 { attackTimer = max(0, attackTimer - dt) }
+
+        if isDeadBall {
+            updateDeadBall(dt: dt)
+        } else if isInflatingFullHeight {
+            updateInflate(dt: dt)
+        } else {
+            updateAlive(dt: dt)
+        }
+
+        updateCamera(dt: dt)
+        updateRig(dt: dt)
+        updateStatus()
+    }
+
+    private func updateAlive(dt: CGFloat) {
+        let target = stickInputX * moveSpeed
+        let k = min(1, dt * (isGrounded ? 16 : 8))
+        playerVel.x += (target - playerVel.x) * k
+        if abs(stickInputX) > 0.15 {
+            facingRight = stickInputX > 0
+        }
+
+        isGliding = isJumpHeld && !isGrounded && playerVel.y > 0
+        if isGliding {
+            playerVel.y += glideGravity * dt
+            playerVel.y = min(playerVel.y, maxGlideFallSpeed)
+        } else {
+            playerVel.y += gravity * dt
+        }
+
+        let prevBottom = playerPos.y
+        playerPos.x += playerVel.x * dt
+        playerPos.x = min(max(playerPos.x, 24), worldWidth - 24)
+        playerPos.y += playerVel.y * dt
+
+        isGrounded = false
+        if playerVel.y >= 0,
+           let surface = landingSurface(prevBottom: prevBottom, newBottom: playerPos.y,
+                                        centerX: playerPos.x, halfWidth: footHalfWidth) {
+            playerPos.y = surface
+            playerVel.y = 0
+            isGrounded = true
+            isGliding = false
+        }
+
+        if playerPos.y - playerSize.height < 0 {
+            playerPos.y = playerSize.height
+            if playerVel.y < 0 { playerVel.y = 0 }
+        }
+
+        if attackTimer > 0 && hazardActive {
+            let f = fistWorldCenter()
+            let fistRect = CGRect(x: f.x - 16, y: f.y - 16, width: 32, height: 32)
+            if fistRect.intersects(hazardTargetView.frame) {
+                hazardActive = false
+                hazardTargetView.alpha = 0.2
+                hitFlashTimer = 0.15
+            }
+        }
+
+        if hazardActive {
+            let body = CGRect(x: playerPos.x - 20, y: playerPos.y - 80, width: 40, height: 76)
+            if body.intersects(hazardTargetView.frame.insetBy(dx: 4, dy: 4)) {
+                startInflate()
+            }
+        }
+    }
+
+    private func updateInflate(dt: CGFloat) {
+        inflateTimer += dt
+        let t = min(1, inflateTimer / fullHeightInflateDuration)
+        playerVel.x *= max(0, 1 - dt * 6)
+        playerVel.y = -80
+        playerPos.x += playerVel.x * dt
+        playerPos.x = min(max(playerPos.x, 24), worldWidth - 24)
+        playerPos.y += playerVel.y * dt
+        playerPos.y = max(playerPos.y, 118)
+        if t >= 1 {
+            becomeBall()
+        }
+    }
+
+    private func updateDeadBall(dt: CGFloat) {
+        playerVel.y += gravity * dt
+        let prevBottom = playerPos.y
+        playerPos.x += playerVel.x * dt
+        playerPos.x = min(max(playerPos.x, ballRadius), worldWidth - ballRadius)
+        playerPos.y += playerVel.y * dt
+
+        isGrounded = false
+        if playerVel.y >= 0,
+           let surface = landingSurface(prevBottom: prevBottom, newBottom: playerPos.y,
+                                        centerX: playerPos.x, halfWidth: ballRadius * 0.8) {
+            playerPos.y = surface
+            if playerVel.y > 90 {
+                playerVel.y = -playerVel.y * 0.62
+                playerVel.x *= 0.9
+            } else {
+                playerVel.y = 0
+                isGrounded = true
+            }
+        }
+
+        if isGrounded {
+            playerVel.x *= max(0, 1 - dt * 1.5)
+        }
+        if playerPos.x <= ballRadius || playerPos.x >= worldWidth - ballRadius {
+            playerVel.x = -playerVel.x * 0.5
+        }
+        ballAngle += playerVel.x * dt / ballRadius
+    }
+
+    // MARK: - Camera
+
+    private func updateCamera(dt: CGFloat) {
+        let viewW = view.bounds.width
+        let maxOffset = max(0, worldWidth - viewW)
+        let target = min(max(playerPos.x - viewW * 0.45, 0), maxOffset)
+        cameraOffsetX += (target - cameraOffsetX) * min(1, dt * 8)
+        cameraOffsetX = min(max(cameraOffsetX, 0), maxOffset)
+        let scale = UIScreen.main.scale
+        let snapped = (cameraOffsetX * scale).rounded() / scale
+        worldContainer.frame = CGRect(x: -snapped, y: 0, width: worldWidth, height: view.bounds.height)
+    }
+
+    // MARK: - Rig
+
+    private func updateRig(dt: CGFloat) {
+        let dir: CGFloat = facingRight ? 1 : -1
+
+        if isDeadBall {
+            deathBallView.center = CGPoint(x: playerPos.x, y: playerPos.y - ballRadius)
+            deathBallView.transform = CGAffineTransform(rotationAngle: ballAngle)
+            return
+        }
+
+        let run: CGFloat = isGrounded ? min(1, abs(playerVel.x) / moveSpeed) : 0
+        if run > 0.05 {
+            animPhase += dt * (8 + 10 * run)
+            if animPhase > .pi * 2 { animPhase -= .pi * 2 }
+        }
+        if isGliding {
+            glidePhase += dt * 55
+            if glidePhase > .pi * 2 { glidePhase = glidePhase.truncatingRemainder(dividingBy: .pi * 2) }
+        }
+
+        var scale: CGFloat = 1
+        var ease: CGFloat = 0
+        if isInflatingFullHeight {
+            let t = min(1, inflateTimer / fullHeightInflateDuration)
+            ease = t * t * (3 - 2 * t)
+            scale = 1 + (inflateMaxScale - 1) * ease
+        }
+
+        characterRigView.center = CGPoint(x: playerPos.x, y: playerPos.y - playerSize.height / 2)
+        characterRigView.transform = CGAffineTransform(scaleX: scale, y: scale)
+        characterRigView.alpha = hitFlashTimer > 0 ? (sin(hitFlashTimer * 80) > 0 ? 1 : 0.35) : 1
+
+        let cx = playerSize.width / 2
+        let cy = playerSize.height / 2
+        let flip = CGAffineTransform(scaleX: dir, y: 1)
+        let bob: CGFloat = -abs(sin(animPhase)) * 2.5 * run
+
+        torsoView.center = CGPoint(x: cx, y: cy + bob)
+        torsoView.transform = flip
+
+        let headCenter = CGPoint(x: cx, y: cy - 26 + bob)
+        headView.center = headCenter
+        headView.transform = flip
+
+        eyesView.center = CGPoint(x: headCenter.x + 4 * dir, y: headCenter.y + 2)
+        eyesView.transform = flip
+
+        hairView.center = CGPoint(x: headCenter.x, y: headCenter.y - 14)
+        var hairScaleX = dir
+        if isGliding {
+            hairScaleX = dir * (0.15 + 0.85 * sin(glidePhase))
+        }
+        hairView.transform = CGAffineTransform(scaleX: hairScaleX, y: 1)
+
+        var frontHandX = 22 * dir
+        var backHandX = -22 * dir
+        var frontHandY: CGFloat = 6
+        var backHandY: CGFloat = 6
+
+        if isGliding {
+            frontHandX = 28 * dir
+            backHandX = -28 * dir
+            frontHandY = -4
+            backHandY = -4
+        } else if !isGrounded {
+            frontHandY = -2
+            backHandY = -2
+        } else {
+            frontHandX += sin(animPhase) * 8 * run * dir
+            backHandX += sin(animPhase + .pi) * 8 * run * dir
+            frontHandY += sin(animPhase) * 5 * run
+            backHandY += sin(animPhase + .pi) * 5 * run
+        }
+        if attackTimer > 0 {
+            frontHandX = dir * (22 + 75 * attackProgress())
+            frontHandY = 6
+        }
+
+        frontHandView.center = CGPoint(x: cx + frontHandX, y: cy + frontHandY + bob)
+        frontHandView.transform = flip
+        backHandView.center = CGPoint(x: cx + backHandX, y: cy + backHandY + bob)
+        backHandView.transform = flip
+
+        var frontFootDX: CGFloat = 9 * dir
+        var backFootDX: CGFloat = -9 * dir
+        var frontFootDY: CGFloat = 0
+        var backFootDY: CGFloat = 0
+
+        if !isGrounded {
+            frontFootDX += 5 * dir
+            backFootDX -= 3 * dir
+            frontFootDY = isGliding ? -6 : -9
+            backFootDY = isGliding ? -6 : -9
+        } else {
+            frontFootDX += cos(animPhase) * 10 * run * dir
+            backFootDX += cos(animPhase + .pi) * 10 * run * dir
+            frontFootDY = -max(0, sin(animPhase)) * 7 * run
+            backFootDY = -max(0, sin(animPhase + .pi)) * 7 * run
+        }
+
+        let footY = cy + 34
+        frontFootView.center = CGPoint(x: cx + frontFootDX, y: footY + frontFootDY)
+        frontFootView.transform = flip
+        backFootView.center = CGPoint(x: cx + backFootDX, y: footY + backFootDY)
+        backFootView.transform = flip
+
+        if isInflatingFullHeight {
+            fullHeightInflateView.isHidden = false
+            fullHeightInflateView.bounds = CGRect(x: 0, y: 0,
+                                                  width: playerSize.width * scale * 1.15,
+                                                  height: playerSize.height * scale * 1.15)
+            fullHeightInflateView.center = characterRigView.center
+            fullHeightInflateView.alpha = 0.25 + 0.45 * ease
+        } else {
+            fullHeightInflateView.isHidden = true
+        }
+
+        if attackTimer > 0 && !isInflatingFullHeight {
+            attackSpriteView.isHidden = false
+            attackSpriteView.center = fistWorldCenter()
+            attackSpriteView.transform = CGAffineTransform(scaleX: dir, y: 1)
+        } else {
+            attackSpriteView.isHidden = true
+        }
+    }
+
+    private func updateStatus() {
+        let text: String
+        if isDeadBall {
+            text = "Шар\nНажми «Сброс»"
+        } else if isInflatingFullHeight {
+            text = "Раздувание!"
+        } else if attackTimer > 0 {
+            text = "Атака"
+        } else if isGliding {
+            text = "Планирование"
+        } else if !isGrounded {
+            text = "Прыжок"
+        } else if abs(playerVel.x) > 20 {
+            text = "Бег"
+        } else {
+            text = "Готов"
+        }
+        if text != lastStatusText {
+            lastStatusText = text
+            statusLabel.text = text
+        }
+    }
+}
+
+private final class DisplayLinkProxy: NSObject {
+    weak var target: ViewController?
+
+    init(target: ViewController) {
+        self.target = target
+        super.init()
+    }
+
+    @objc func tick(_ link: CADisplayLink) {
+        target?.step(link)
     }
 }
