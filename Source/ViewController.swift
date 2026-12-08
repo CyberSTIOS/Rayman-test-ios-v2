@@ -2,6 +2,7 @@ import UIKit
 
 private enum SpriteSheetCropper {
     /// Crops a normalized (0.0...1.0) rectangle so it adapts to any PNG resolution.
+    /// The result is redrawn into its own bitmap so the full sheet can be released.
     static func cropNormalized(image: UIImage, normRect: CGRect) -> UIImage? {
         guard let cgImage = image.cgImage else { return nil }
         let width = CGFloat(cgImage.width)
@@ -19,7 +20,15 @@ private enum SpriteSheetCropper {
         guard !clamped.isNull, clamped.width > 2, clamped.height > 2 else { return nil }
 
         guard let croppedCG = cgImage.cropping(to: clamped) else { return nil }
-        return UIImage(cgImage: croppedCG, scale: image.scale, orientation: image.imageOrientation)
+        let scale = image.scale
+        let size = CGSize(width: clamped.width / scale, height: clamped.height / scale)
+        let format = UIGraphicsImageRendererFormat.default()
+        format.scale = scale
+        format.opaque = false
+        let src = UIImage(cgImage: croppedCG, scale: scale, orientation: image.imageOrientation)
+        return UIGraphicsImageRenderer(size: size, format: format).image { _ in
+            src.draw(in: CGRect(origin: .zero, size: size))
+        }
     }
 }
 
@@ -28,7 +37,7 @@ final class ViewController: UIViewController {
     private var displayLink: CADisplayLink?
     private var lastTimestamp: CFTimeInterval = 0
 
-    // Larger scrolling room and entities
+    // Scrolling room and entities
     private let roomBackground = UIView()
     private let worldContainer = UIView()
     private let floorView = UIView()
@@ -43,7 +52,7 @@ final class ViewController: UIViewController {
     private let portraitView = UIImageView()
     private let statusLabel = UILabel()
 
-    // Composite Rayman rig container and body parts
+    // Composite character rig container and body parts
     private let characterRigView = UIView()
     private let torsoView = UIImageView()
     private let headView = UIImageView()
@@ -101,7 +110,7 @@ final class ViewController: UIViewController {
     private var torsoSprite: UIImage?
     private var headSprite: UIImage?
     private var hairSprite: UIImage?
-    
+
     private let sheetAFileName = "sheetA"
     private let sheetFFileName = "sheetF"
     private let sheetGFileName = "sheetG"
@@ -385,9 +394,9 @@ final class ViewController: UIViewController {
         stickKnobView.isUserInteractionEnabled = false
         stickBaseView.addSubview(stickKnobView)
 
-        styleButton(jumpButton, title: "Прыжок", color: UIColor(red: 0.2, green: 0.7, blue: 0.3, alpha: 1))
-        styleButton(attackButton, title: "Атака", color: UIColor(red: 0.9, green: 0.4, blue: 0.2, alpha: 1))
-        styleButton(resetButton, title: "Сброс", color: UIColor(red: 0.3, green: 0.3, blue: 0.7, alpha: 1))
+        styleButton(jumpButton, title: "Jump", color: UIColor(red: 0.2, green: 0.7, blue: 0.3, alpha: 1))
+        styleButton(attackButton, title: "Attack", color: UIColor(red: 0.9, green: 0.4, blue: 0.2, alpha: 1))
+        styleButton(resetButton, title: "Reset", color: UIColor(red: 0.3, green: 0.3, blue: 0.7, alpha: 1))
 
         jumpButton.addTarget(self, action: #selector(jumpDown), for: .touchDown)
         jumpButton.addTarget(self, action: #selector(jumpUp), for: [.touchUpInside, .touchUpOutside, .touchCancel])
@@ -786,7 +795,8 @@ final class ViewController: UIViewController {
         if isGrounded {
             playerVel.x *= max(0, 1 - dt * 1.5)
         }
-        if playerPos.x <= ballRadius || playerPos.x >= worldWidth - ballRadius {
+        if (playerPos.x <= ballRadius && playerVel.x < 0) ||
+           (playerPos.x >= worldWidth - ballRadius && playerVel.x > 0) {
             playerVel.x = -playerVel.x * 0.5
         }
         ballAngle += playerVel.x * dt / ballRadius
@@ -935,19 +945,19 @@ final class ViewController: UIViewController {
     private func updateStatus() {
         let text: String
         if isDeadBall {
-            text = "Шар\nНажми «Сброс»"
+            text = "Ball\nTap Reset"
         } else if isInflatingFullHeight {
-            text = "Раздувание!"
+            text = "Inflating!"
         } else if attackTimer > 0 {
-            text = "Атака"
+            text = "Attack"
         } else if isGliding {
-            text = "Планирование"
+            text = "Gliding"
         } else if !isGrounded {
-            text = "Прыжок"
+            text = "Jump"
         } else if abs(playerVel.x) > 20 {
-            text = "Бег"
+            text = "Run"
         } else {
-            text = "Готов"
+            text = "Ready"
         }
         if text != lastStatusText {
             lastStatusText = text
