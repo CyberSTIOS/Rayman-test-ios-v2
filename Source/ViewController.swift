@@ -111,10 +111,11 @@ final class ViewController: UIViewController {
     private var headSprite: UIImage?
     private var hairSprite: UIImage?
 
-    private let sheetAFileName = "sheetA"
-    private let sheetFFileName = "sheetF"
-    private let sheetGFileName = "sheetG"
-    private let uiBarPortraitFileName = "uiBarPortrait"
+    private let sheetAFileName = "rayman_a1"
+    private let sheetFFileName = "rayman_f1"
+    private let sheetGFileName = "rayman_g1"
+    private let uiBarPortraitFileName = "ui_bar_rayman_a1"
+
 
     private var handSprite: UIImage?
     private var footSprite: UIImage?
